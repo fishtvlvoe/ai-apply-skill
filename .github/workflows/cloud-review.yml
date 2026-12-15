@@ -1,0 +1,149 @@
+name: 雲端 Claude 獨立驗證
+
+# PR 一開（或推新 commit）就在雲端跑一位 Claude Sonnet 獨立驗證員：
+# 1. 與 CI 同時開始讀 PR diff、REVIEW.md 與被改到的程式（唯讀）。
+# 2. 等 CI 完成後，把判決與 CI 結果一起留言到 PR：
+#    「獨立驗證：可合併 <head7>」或「獨立驗證：不可合併 <head7>」。
+# 3. 判「可合併」時在 PR body 補上 reviewed-head 標記。
+# 合併仍只由老魚CEO 走 merge-gate.sh，這裡不 push、不合併、不加標籤。
+#
+# 安全設計（2026-12-15 重構）：
+# - 用 pull_request_target：workflow、驗證腳本、提示詞與 REVIEW.md 都取自 base 分支（main），PR 作者改不到。
+# - PR head 的程式碼只 checkout 到 `pr/` 當唯讀資料，不執行；所有 node 腳本都跑 base 根目錄版本。
+# - 權限分離：跑 claude 的那一步沒有 GH_TOKEN；只有最後留言那一步拿 github.token，且 claude 已結束。
+# - 只跑同 repo 非 draft PR（fork PR 拿不到 secrets）。
+#
+# 成本控制：使用 claude --bare + 自訂精簡 system prompt（不載入 Claude Code 82k token 預設提示），
+# 只給 Read/Grep/Glob，無 Bash/網路工具；每次執行另設 --max-turns 與 --max-budget-usd 上限。
+# 金鑰：repo secret ANTHROPIC_CLOUD_TRIAL_API_KEY（Anthropic 試點 key，額度用完就換並更新 secret）。
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: ["main"]
+
+# 同一張 PR 連續推送只保留最新一次（舊的驗證員直接取消，不浪費後續 API 額度）。
+concurrency:
+  group: cloud-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: read
+  statuses: read
+
+jobs:
+  cloud-review:
+    name: 雲端 Claude 驗證員
+    # 只在同 repo 的 PR 執行（fork PR 拿不到 secrets，也不該拿）。
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false
+    runs-on: ubicloud-standard-4
+    timeout-minutes: 45
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      REPO: ${{ github.repository }}
+      REVIEW_MODEL: claude-sonnet-5-5
+      CI: "true"
+    steps:
+      - name: 取得 base 分支（受信任的腳本、規則與 REVIEW.md 來源）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 取得 PR head 程式碼（只當唯讀資料放在 pr/，不執行）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: pr
+
+      - name: 安裝 Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 安裝 Claude Code CLI（固定版本）
+        run: npm install -g @anthropic-ai/claude-code@2.1.347
+
+      - name: 驗證腳本單元測試（base 版）
+        shell: bash
+        run: node --test scripts/cloud-review-format.test.mjs
+
+      - name: 準備唯讀審查上下文
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # base 版受信任規則與腳本必須存在
+          test -f REVIEW.md
+          test -f .github/cloud-review/instructions.md
+          test -f scripts/cloud-review/review.mjs
+          test -f scripts/cloud-review/publish.mjs
+          if ! git -C pr cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            git -C pr fetch --no-tags origin "$BASE_SHA"
+          fi
+          git -C pr cat-file -e "$BASE_SHA^{commit}"
+          git -C pr cat-file -e "$HEAD_SHA^{commit}"
+          mkdir -p review-context
+          # 審查規則一律用 base 分支的 REVIEW.md（不看 PR 分支自行改的版本）
+          git -C pr show "$BASE_SHA:REVIEW.md" > review-context/REVIEW.md
+          git -C pr diff --name-status "$BASE_SHA...$HEAD_SHA" > review-context/changed-files.txt
+          git -C pr diff --stat "$BASE_SHA...$HEAD_SHA" > review-context/diff-stat.txt
+          git -C pr diff "$BASE_SHA...$HEAD_SHA" > review-context/diff.patch
+          git -C pr log --oneline "$BASE_SHA..$HEAD_SHA" > review-context/commits.txt
+          gh pr view "$PR_NUMBER" -R "$REPO" \
+            --json number,title,body,author,baseRefName,headRefName,headRefOid,url,labels,files \
+            > review-context/pr.json
+          gh pr view "$PR_NUMBER" -R "$REPO" --json comments,reviews \
+            > review-context/prior-comments.json
+          echo "changed files: $(wc -l < review-context/changed-files.txt | tr -d ' ')"
+          echo "diff bytes: $(wc -c < review-context/diff.patch | tr -d ' ')"
+
+      # 這一步只拿 Anthropic key，沒有 GH_TOKEN；claude 是唯讀的，不能寫入或呼叫網路工具（API 呼叫除外）。
+      - name: 執行雲端 Claude 驗證員
+        shell: bash
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_CLOUD_TRIAL_API_KEY }}
+        run: |
+          set -o pipefail
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::error::缺少 repo secret ANTHROPIC_CLOUD_TRIAL_API_KEY，無法執行雲端 Claude 驗證員"
+            node -e "require('fs').writeFileSync(process.env.RUNNER_TEMP + '/cloud-review-claude.json', JSON.stringify({ ok: false, error: '缺少 repo secret ANTHROPIC_CLOUD_TRIAL_API_KEY' }))"
+            exit 0
+          fi
+          # HOME 指到乾淨目錄，避免讀到 runner 上的個人設定
+          export HOME="$RUNNER_TEMP/claude-home"
+          mkdir -p "$HOME"
+          node scripts/cloud-review/review.mjs 2>&1 | tee "$RUNNER_TEMP/cloud-review.log"
+
+      # 這一步 claude 已結束，才拿 github.token 等 CI、留言、補 reviewed-head。
+      - name: 等 CI 完成、套用閘門並留言
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          node scripts/cloud-review/publish.mjs 2>&1 | tee -a "$RUNNER_TEMP/cloud-review.log"
+
+      - name: 上傳驗證輸出（供成本與判決稽核）
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-review-result
+          path: |
+            ${{ runner.temp }}/cloud-review-claude.json
+            ${{ runner.temp }}/cloud-review-result.json
+            ${{ runner.temp }}/cloud-review.log
+            ${{ runner.temp }}/claude-stdout.txt
+            ${{ runner.temp }}/claude-stderr.txt
+          retention-days: 14
+          if-no-files-found: ignore
