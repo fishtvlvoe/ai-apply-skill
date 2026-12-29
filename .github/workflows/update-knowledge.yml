@@ -8,7 +8,7 @@ on:
 
 jobs:
   update:
-    runs-on: ubicloud-standard-4
+    runs-on: [self-hosted, Linux, X64, ai-apply-skill]
     permissions:
       contents: write
       issues: write
